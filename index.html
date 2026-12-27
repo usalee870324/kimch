@@ -90,6 +90,18 @@
   }
   .btn:disabled{opacity:.5;}
   footer{margin-top:24px;font-size:11px;color:#5a6a7d;text-align:center;line-height:1.8;}
+
+  .skel{
+    background:var(--card);border:1px solid var(--line);border-radius:16px;
+    padding:16px;margin-bottom:12px;
+  }
+  .skel-bar{
+    height:14px;border-radius:6px;
+    background:linear-gradient(90deg,var(--card2) 25%,#252f40 50%,var(--card2) 75%);
+    background-size:200% 100%;animation:shimmer 1.4s infinite;
+  }
+  .skel-row{height:36px;border-radius:10px;margin-top:8px;}
+  @keyframes shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 </style>
 </head>
 <body>
@@ -154,28 +166,101 @@ const COINS = [
   { sym:'MANA', name:'디센트럴랜드' },
   { sym:'ALGO', name:'알고랜드' },
 ];
+const CACHE_KEY = 'kimch_cache_v1';
+const PROXY_KEY = 'kimch_best_proxy_v1';
 const $ = id => document.getElementById(id);
+
 let FX = { krw:null, php:null };
+let UP = {}, BN = {}, CP = {};
+let cpFailed = false, busy = false, cpBusy = false, lastUpdatedAt = 0;
 
 const fmt = (n,d=2)=> n==null?'—':n.toLocaleString('ko-KR',{maximumFractionDigits:d});
 const fmtSmart = n => n==null?'—': n>=1000?fmt(n,0): n>=1?fmt(n,2): n>=0.01?fmt(n,4): fmt(n,8);
 
-async function j(url){
-  const r = await fetch(url);
-  if(!r.ok) throw new Error('HTTP '+r.status);
-  return r.json();
+async function j(url, timeoutMs=6000, outerSignal){
+  const ctrl = new AbortController();
+  const timer = setTimeout(()=>ctrl.abort(), timeoutMs);
+  const onAbort = ()=>ctrl.abort();
+  if(outerSignal){
+    if(outerSignal.aborted){ clearTimeout(timer); throw new Error('aborted'); }
+    outerSignal.addEventListener('abort', onAbort, {once:true});
+  }
+  try{
+    const r = await fetch(url, { signal: ctrl.signal });
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    return await r.json();
+  }finally{
+    clearTimeout(timer);
+    if(outerSignal) outerSignal.removeEventListener('abort', onAbort);
+  }
+}
+
+function updateFxUI(){
+  $('fx-krw').textContent = FX.krw!=null ? fmt(FX.krw,1)+'원' : '—';
+  $('fx-php').textContent = FX.php!=null ? '₱'+fmt(FX.php,2) : '—';
+}
+
+function saveCache(){
+  try{
+    localStorage.setItem(CACHE_KEY, JSON.stringify({
+      fx: FX, up: UP, bn: BN, cp: CP, ts: lastUpdatedAt || Date.now()
+    }));
+  }catch(_){}
+}
+
+function restoreCache(){
+  try{
+    const raw = localStorage.getItem(CACHE_KEY);
+    if(!raw) return false;
+    const c = JSON.parse(raw);
+    if(c.fx && c.fx.krw && c.fx.php){
+      FX = c.fx;
+      updateFxUI();
+    }
+    if(c.up && c.bn && Object.keys(c.up).length && Object.keys(c.bn).length){
+      UP = c.up; BN = c.bn; CP = c.cp || {};
+      render(UP, BN, CP, false);
+      const t = c.ts ? new Date(c.ts).toLocaleTimeString('ko-KR') : '';
+      $('updated').textContent = (t ? '이전 시세('+t+') · ' : '') + '실시간 갱신 중…';
+      return true;
+    }
+  }catch(_){}
+  return false;
+}
+
+function renderSkeleton(){
+  $('list').innerHTML = Array.from({length:4}, ()=>
+    '<div class="skel">'
+      +'<div class="skel-bar" style="width:42%;height:18px;margin-bottom:12px;"></div>'
+      +'<div class="skel-bar skel-row"></div>'
+      +'<div class="skel-bar skel-row"></div>'
+    +'</div>'
+  ).join('');
 }
 
 async function getFX(){
-  const d = await j('https://open.er-api.com/v6/latest/USD');
-  FX.krw = d.rates.KRW; FX.php = d.rates.PHP;
-  $('fx-krw').textContent = fmt(FX.krw,1)+'원';
-  $('fx-php').textContent = '₱'+fmt(FX.php,2);
+  const raceCtrl = new AbortController();
+  const fetchPrimary = async ()=>{
+    const d = await j('https://open.er-api.com/v6/latest/USD', 5000, raceCtrl.signal);
+    if(!d?.rates?.KRW || !d?.rates?.PHP) throw new Error('invalid fx');
+    raceCtrl.abort();
+    return { krw: d.rates.KRW, php: d.rates.PHP };
+  };
+  const fetchBackup = async ()=>{
+    const d = await j('https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/usd.json', 5000, raceCtrl.signal);
+    if(!d?.usd?.krw || !d?.usd?.php) throw new Error('invalid backup fx');
+    raceCtrl.abort();
+    return { krw: d.usd.krw, php: d.usd.php };
+  };
+  const rates = await Promise.any([fetchPrimary(), fetchBackup()]);
+  FX.krw = rates.krw; FX.php = rates.php;
+  updateFxUI();
+  saveCache();
 }
 
 async function getUpbit(){
   const mkts = COINS.map(c=>'KRW-'+c.sym).join(',');
-  const d = await j('https://api.upbit.com/v1/ticker?markets='+mkts);
+  const d = await j('https://api.upbit.com/v1/ticker?markets='+mkts, 6000);
   const out = {};
   d.forEach(t=>{ out[t.market.replace('KRW-','')] = t.trade_price; });
   return out;
@@ -183,24 +268,48 @@ async function getUpbit(){
 
 async function getBinance(){
   const syms = JSON.stringify(COINS.filter(c=>c.sym!=='USDT').map(c=>c.sym+'USDT'));
-  const d = await j('https://api.binance.com/api/v3/ticker/price?symbols='+encodeURIComponent(syms));
+  const d = await j('https://api.binance.com/api/v3/ticker/price?symbols='+encodeURIComponent(syms), 6000);
   const out = { USDT: 1.0 }; // 테더는 달러 페그 기준값 $1.00
   d.forEach(t=>{ out[t.symbol.slice(0,-4)] = parseFloat(t.price); });
   return out;
 }
 
 async function fetchWithCorsFallback(url){
-  // 1) 직접 → 2) corsproxy.io → 3) allorigins 순서로 시도
   const routes = [
     url,
     'https://corsproxy.io/?url=' + encodeURIComponent(url),
-    'https://api.allorigins.win/raw?url=' + encodeURIComponent(url)
+    'https://api.allorigins.win/raw?url=' + encodeURIComponent(url),
+    'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(url)
   ];
-  let lastErr;
-  for(const r of routes){
-    try{ return await j(r); }catch(e){ lastErr = e; }
+
+  // 이전에 성공했던 빠른 경로가 있으면 먼저 시도
+  let savedIdx = -1;
+  try{
+    const v = parseInt(localStorage.getItem(PROXY_KEY), 10);
+    if(v >= 0 && v < routes.length) savedIdx = v;
+  }catch(_){}
+
+  if(savedIdx >= 0){
+    try{
+      const d = await j(routes[savedIdx], 4500);
+      if(Array.isArray(d) && d.length) return d;
+    }catch(_){}
   }
-  throw lastErr;
+
+  // 나머지 경로는 순차 대기 대신 병렬 경주(가장 먼저 응답한 경로 채택)
+  const raceCtrl = new AbortController();
+  const attempts = routes
+    .map((r, idx) => ({ r, idx }))
+    .filter(({ idx }) => idx !== savedIdx)
+    .map(({ r, idx }) =>
+      j(r, 5500, raceCtrl.signal).then(d => {
+        if(!Array.isArray(d) || !d.length) throw new Error('invalid payload');
+        try{ localStorage.setItem(PROXY_KEY, String(idx)); }catch(_){}
+        raceCtrl.abort();
+        return d;
+      })
+    );
+  return await Promise.any(attempts);
 }
 
 async function getCoinsPh(){
@@ -240,7 +349,11 @@ function render(up, bn, cp, cpFailed){
     }
     return true;
   });
-  if(show.length===0) show = COINS; // Coins.ph 연결 실패 시 임시로 전체 표시
+  if(show.length===0){
+    // Coins.ph 로딩 전이거나 연결 실패 시 업비트·바이낸스 시세 먼저 표시
+    show = COINS.filter(c => up[c.sym]!=null && bn[c.sym]!=null);
+    if(show.length===0) show = COINS;
+  }
   list.innerHTML = show.map(c=>{
     const u = up[c.sym], b = bn[c.sym], p = cp[c.sym];
     const bKrw = (b!=null&&FX.krw) ? b*FX.krw : null;
@@ -269,43 +382,89 @@ function render(up, bn, cp, cpFailed){
   }).join('');
 }
 
-let CP = {}, cpFailed = false, busy = false;
-
 async function loadCoinsPh(){
+  if(cpBusy) return;
+  cpBusy = true;
   try{
     const cp = await getCoinsPh();
-    if(Object.keys(cp).length){ CP = cp; cpFailed = false; }
-    else cpFailed = true;
-  }catch(e){ cpFailed = true; }
+    if(Object.keys(cp).length){
+      CP = cp;
+      cpFailed = false;
+      saveCache();
+      if(Object.keys(UP).length && Object.keys(BN).length){
+        render(UP, BN, CP, cpFailed);
+      }
+    }else{
+      cpFailed = true;
+    }
+  }catch(e){
+    cpFailed = true;
+  }finally{
+    cpBusy = false;
+  }
 }
 
 async function load(){
   if(busy) return;  // 이전 호출이 안 끝났으면 이번 턴은 건너뜀
   busy = true;
+  const btn = $('refresh');
+  btn.disabled = true;
   try{
-    if(!FX.krw) await getFX();
-    const [up, bn] = await Promise.all([
+    // 환율·업비트·바이낸스를 병렬 요청 (캐시된 환율이 없으면 환율도 함께 대기)
+    const fxPromise = FX.krw
+      ? Promise.resolve()
+      : getFX().catch(e=>{throw new Error('환율: '+e.message)});
+    const [ , up, bn ] = await Promise.all([
+      fxPromise,
       getUpbit().catch(e=>{throw new Error('업비트: '+e.message)}),
       getBinance().catch(e=>{throw new Error('바이낸스: '+e.message)})
     ]);
-    render(up, bn, CP, cpFailed);
-    $('updated').textContent = '업데이트: '+new Date().toLocaleTimeString('ko-KR');
+    UP = up; BN = bn;
+    lastUpdatedAt = Date.now();
+    render(UP, BN, CP, cpFailed);
+    $('updated').textContent = '업데이트: '+new Date(lastUpdatedAt).toLocaleTimeString('ko-KR');
     $('err').style.display='none';
+    saveCache();
   }catch(e){
     $('err').textContent = '시세를 불러오지 못했습니다: '+e.message+' — 이 앱은 Claude 미리보기에서는 작동하지 않으며, GitHub Pages 주소나 PC에 저장한 파일로 열어야 합니다.';
     $('err').style.display='block';
   }finally{
     busy = false;
+    btn.disabled = false;
   }
+}
+
+function refreshAll(){
+  load();
+  loadCoinsPh();
 }
 
 if('serviceWorker' in navigator){
   navigator.serviceWorker.register('sw.js').catch(()=>{});
 }
-$('refresh').addEventListener('click', ()=>{ loadCoinsPh().then(load); });
-loadCoinsPh().then(load);
-setInterval(()=>{ loadCoinsPh().then(load); }, 30000);  // 전체 시세: 30초
-setInterval(getFX, 600000);                             // 환율: 10분
+
+// 1) 캐시가 있으면 즉시 화면 표시, 최초 방문이면 스켈레톤 표시
+const hadCache = restoreCache();
+if(!hadCache) renderSkeleton();
+
+// 2) 캐시된 환율이 있어도 백그라운드에서 최신 환율 갱신
+if(FX.krw){
+  getFX().then(()=>{
+    if(Object.keys(UP).length && Object.keys(BN).length) render(UP, BN, CP, cpFailed);
+  }).catch(()=>{});
+}
+
+// 3) 업비트·바이낸스·환율과 Coins.ph를 서로 블로킹 없이 병렬 로드
+refreshAll();
+
+$('refresh').addEventListener('click', refreshAll);
+setInterval(refreshAll, 30000);                         // 전체 시세: 30초
+setInterval(()=>getFX().catch(()=>{}), 600000);         // 환율: 10분
+document.addEventListener('visibilitychange', ()=>{
+  if(document.visibilityState === 'visible' && Date.now() - lastUpdatedAt > 15000){
+    refreshAll();
+  }
+});
 </script>
 </body>
 </html>
