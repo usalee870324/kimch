@@ -167,12 +167,15 @@ const COINS = [
   { sym:'ALGO', name:'알고랜드' },
 ];
 const CACHE_KEY = 'kimch_cache_v1';
-const PROXY_KEY = 'kimch_best_proxy_v1';
+const WANT_SET = new Set(COINS.map(c=>c.sym));
 const $ = id => document.getElementById(id);
 
 let FX = { krw:null, php:null };
 let UP = {}, BN = {}, CP = {};
-let cpFailed = false, busy = false, cpBusy = false, lastUpdatedAt = 0;
+let cpFailed = false, busy = false, lastUpdatedAt = 0;
+
+let upbitWs = null, upbitTickAt = 0, upbitWaiters = [];
+let coinsWs = null, coinsRenderTimer = null, eagerRenderUntil = 0, hideCloseTimer = null, retryTimer = null;
 
 const fmt = (n,d=2)=> n==null?'—':n.toLocaleString('ko-KR',{maximumFractionDigits:d});
 const fmtSmart = n => n==null?'—': n>=1000?fmt(n,0): n>=1?fmt(n,2): n>=0.01?fmt(n,4): fmt(n,8);
@@ -221,7 +224,7 @@ function restoreCache(){
       UP = c.up; BN = c.bn; CP = c.cp || {};
       render(UP, BN, CP, false);
       const t = c.ts ? new Date(c.ts).toLocaleTimeString('ko-KR') : '';
-      $('updated').textContent = (t ? '이전 시세('+t+') · ' : '') + '실시간 갱신 중…';
+      $('updated').textContent = (t ? '이전 시세('+t+') · ' : '') + '실시간 연결 중…';
       return true;
     }
   }catch(_){}
@@ -258,76 +261,237 @@ async function getFX(){
   saveCache();
 }
 
-async function getUpbit(){
+// 업비트 REST API는 브라우저 Origin 단위로 분당 ~7회(limit-by-origin) 제한이 걸려 HTTP 429가 발생하므로,
+// 공식 WebSocket 실시간 스냅샷·스트림을 기본으로 사용하고 WebSocket 불가 환경에서만 REST로 폴백
+function flushUpbitWaiters(err){
+  const list = upbitWaiters;
+  upbitWaiters = [];
+  list.forEach(w => {
+    clearTimeout(w.timer);
+    if(w.settleTimer) clearTimeout(w.settleTimer);
+    err ? w.reject(err) : w.resolve({ ...UP });
+  });
+}
+
+function ensureUpbitWS(){
+  if(upbitWs && (upbitWs.readyState === WebSocket.OPEN || upbitWs.readyState === WebSocket.CONNECTING)){
+    return;
+  }
+  if(typeof WebSocket === 'undefined') return;
+  try{
+    const ws = new WebSocket('wss://api.upbit.com/websocket/v1');
+    ws.binaryType = 'arraybuffer';
+    upbitWs = ws;
+    const decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
+
+    ws.onopen = ()=>{
+      try{
+        ws.send(JSON.stringify([
+          { ticket: 'kimch-tracker' },
+          { type: 'ticker', codes: COINS.map(c=>'KRW-'+c.sym) }
+        ]));
+      }catch(_){}
+    };
+
+    ws.onmessage = async (e)=>{
+      try{
+        let txt;
+        if(typeof e.data === 'string') txt = e.data;
+        else if(decoder && (e.data instanceof ArrayBuffer || ArrayBuffer.isView(e.data) || (e.data && typeof e.data.byteLength === 'number'))) txt = decoder.decode(e.data);
+        else if(e.data && typeof e.data.text === 'function') txt = await e.data.text();
+        else return;
+
+        const d = JSON.parse(txt);
+        if(d && d.code && d.trade_price){
+          UP[d.code.replace('KRW-','')] = d.trade_price;
+          upbitTickAt = Date.now();
+          const cnt = Object.keys(UP).length;
+          if(upbitWaiters.length){
+            if(cnt >= COINS.length){
+              flushUpbitWaiters(null);
+            }else if(cnt >= 20){
+              upbitWaiters.forEach(w => {
+                if(!w.settleTimer){
+                  w.settleTimer = setTimeout(()=>flushUpbitWaiters(null), 350);
+                }
+              });
+            }
+          }
+        }
+      }catch(_){}
+    };
+
+    const onFail = ()=>{
+      if(upbitWs === ws) upbitWs = null;
+      if(upbitWaiters.length){
+        if(Object.keys(UP).length >= 15) flushUpbitWaiters(null);
+        else flushUpbitWaiters(new Error('WS 연결 실패'));
+      }
+    };
+    ws.onerror = onFail;
+    ws.onclose = onFail;
+  }catch(e){
+    upbitWs = null;
+  }
+}
+
+async function getUpbitRest(){
   const mkts = COINS.map(c=>'KRW-'+c.sym).join(',');
-  const d = await j('https://api.upbit.com/v1/ticker?markets='+mkts, 6000);
+  const d = await j('https://api.upbit.com/v1/ticker?markets='+mkts, 5500);
   const out = {};
   d.forEach(t=>{ out[t.market.replace('KRW-','')] = t.trade_price; });
   return out;
 }
 
-async function getBinance(){
-  const syms = JSON.stringify(COINS.filter(c=>c.sym!=='USDT').map(c=>c.sym+'USDT'));
-  const d = await j('https://api.binance.com/api/v3/ticker/price?symbols='+encodeURIComponent(syms), 6000);
-  const out = { USDT: 1.0 }; // 테더는 달러 페그 기준값 $1.00
-  d.forEach(t=>{ out[t.symbol.slice(0,-4)] = parseFloat(t.price); });
-  return out;
-}
-
-async function fetchWithCorsFallback(url){
-  const routes = [
-    url,
-    'https://corsproxy.io/?url=' + encodeURIComponent(url),
-    'https://api.allorigins.win/raw?url=' + encodeURIComponent(url),
-    'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(url)
-  ];
-
-  // 이전에 성공했던 빠른 경로가 있으면 먼저 시도
-  let savedIdx = -1;
-  try{
-    const v = parseInt(localStorage.getItem(PROXY_KEY), 10);
-    if(v >= 0 && v < routes.length) savedIdx = v;
-  }catch(_){}
-
-  if(savedIdx >= 0){
-    try{
-      const d = await j(routes[savedIdx], 4500);
-      if(Array.isArray(d) && d.length) return d;
-    }catch(_){}
+async function getUpbit(){
+  if(upbitWs && upbitWs.readyState === WebSocket.OPEN && Object.keys(UP).length >= 25 && Date.now() - upbitTickAt < 45000){
+    return { ...UP };
   }
-
-  // 나머지 경로는 순차 대기 대신 병렬 경주(가장 먼저 응답한 경로 채택)
-  const raceCtrl = new AbortController();
-  const attempts = routes
-    .map((r, idx) => ({ r, idx }))
-    .filter(({ idx }) => idx !== savedIdx)
-    .map(({ r, idx }) =>
-      j(r, 5500, raceCtrl.signal).then(d => {
-        if(!Array.isArray(d) || !d.length) throw new Error('invalid payload');
-        try{ localStorage.setItem(PROXY_KEY, String(idx)); }catch(_){}
-        raceCtrl.abort();
-        return d;
-      })
-    );
-  return await Promise.any(attempts);
+  try{
+    if(typeof WebSocket === 'undefined') throw new Error('no ws');
+    return await new Promise((resolve, reject)=>{
+      const w = {
+        resolve,
+        reject,
+        settleTimer: null,
+        timer: setTimeout(()=>{
+          upbitWaiters = upbitWaiters.filter(x => x !== w);
+          if(w.settleTimer) clearTimeout(w.settleTimer);
+          if(Object.keys(UP).length >= 15) resolve({ ...UP });
+          else reject(new Error('WS timeout'));
+        }, 4000)
+      };
+      upbitWaiters.push(w);
+      ensureUpbitWS();
+    });
+  }catch(_){
+    try{
+      const rest = await getUpbitRest();
+      UP = { ...UP, ...rest };
+      upbitTickAt = Date.now();
+      return UP;
+    }catch(restErr){
+      if(Object.keys(UP).length >= 10) return { ...UP };
+      throw restErr;
+    }
+  }
 }
 
-async function getCoinsPh(){
-  // 실시간 호가창(bookTicker)의 매수/매도 중간값 사용 — 거래 끊긴 마켓의 낡은 체결가 문제 방지
-  const d = await fetchWithCorsFallback('https://api.pro.coins.ph/openapi/quote/v1/ticker/bookTicker');
-  const out = {};
-  const want = new Set(COINS.map(c=>c.sym));
-  (Array.isArray(d)?d:[]).forEach(t=>{
-    if(!t.symbol || !t.symbol.endsWith('PHP')) return;
-    const sym = t.symbol.slice(0,-3);
-    if(!want.has(sym)) return;
-    const bid = parseFloat(t.bidPrice), ask = parseFloat(t.askPrice);
-    if(!(bid>0) || !(ask>0)) return;               // 호가 없는 죽은 마켓 제외
-    const spread = (ask-bid)/((ask+bid)/2);
-    if(spread > 0.05) return;                       // 스프레드 5% 초과(비유동) 마켓 제외
-    out[sym] = (bid+ask)/2;
-  });
-  return out;
+async function getBinance(){
+  // 필리핀 일부 통신사(ISP)의 api.binance.com 차단 우회 및 속도 개선을 위해 공식 미러(data-api.binance.vision)와 동시 요청
+  const syms = encodeURIComponent(JSON.stringify(COINS.filter(c=>c.sym!=='USDT').map(c=>c.sym+'USDT')));
+  const endpoints = [
+    'https://data-api.binance.vision/api/v3/ticker/price?symbols='+syms,
+    'https://api.binance.com/api/v3/ticker/price?symbols='+syms
+  ];
+  const raceCtrl = new AbortController();
+  try{
+    const d = await Promise.any(endpoints.map(u =>
+      j(u, 5500, raceCtrl.signal).then(res => {
+        if(!Array.isArray(res) || !res.length) throw new Error('empty');
+        raceCtrl.abort();
+        return res;
+      })
+    ));
+    const out = { USDT: 1.0 }; // 테더는 달러 페그 기준값 $1.00
+    d.forEach(t=>{ out[t.symbol.slice(0,-4)] = parseFloat(t.price); });
+    return out;
+  }catch(e){
+    if(Object.keys(BN).length >= 10) return { ...BN };
+    throw new Error('연결 지연');
+  }
+}
+
+function scheduleCoinsRender(){
+  if(coinsRenderTimer) return;
+  coinsRenderTimer = setTimeout(()=>{
+    coinsRenderTimer = null;
+    saveCache();
+    if(Object.keys(UP).length && Object.keys(BN).length){
+      render(UP, BN, CP, false);
+    }
+  }, 250);
+}
+
+function applyCoinsQuote(sym, bidStr, askStr){
+  if(!WANT_SET.has(sym)) return false;
+  const bid = parseFloat(bidStr), ask = parseFloat(askStr);
+  if(!(bid>0) || !(ask>0)) return false;
+  const spread = (ask-bid)/((ask+bid)/2);
+  if(spread > 0.05){
+    delete CP[sym];
+    return false;
+  }
+  const hadBefore = CP[sym] != null;
+  CP[sym] = (bid+ask)/2;
+  cpFailed = false;
+  return !hadBefore;
+}
+
+// Coins.ph도 CORS 프록시 대신 공식 WebSocket 호가 스트림(bookTicker)에 직접 연결
+function ensureCoinsPhWS(){
+  if(coinsWs && (coinsWs.readyState === WebSocket.OPEN || coinsWs.readyState === WebSocket.CONNECTING)){
+    return;
+  }
+  if(typeof WebSocket === 'undefined'){
+    fallbackCoinsPhRest();
+    return;
+  }
+  try{
+    const streams = COINS.map(c=>c.sym.toLowerCase()+'php@bookTicker').join('/');
+    const ws = new WebSocket('wss://wsapi.pro.coins.ph/openapi/quote/stream?streams='+streams);
+    coinsWs = ws;
+
+    const fallbackTimer = setTimeout(()=>{
+      if(Object.keys(CP).length === 0) fallbackCoinsPhRest();
+    }, 3500);
+
+    ws.onmessage = (e)=>{
+      try{
+        const msg = JSON.parse(typeof e.data === 'string' ? e.data : '');
+        const d = msg.data || msg;
+        if(d && d.s && d.s.endsWith('PHP')){
+          const isNew = applyCoinsQuote(d.s.slice(0,-3), d.b, d.a);
+          if(isNew || Date.now() < eagerRenderUntil){
+            scheduleCoinsRender();
+          }
+        }
+      }catch(_){}
+    };
+
+    const onClose = ()=>{
+      clearTimeout(fallbackTimer);
+      if(coinsWs === ws) coinsWs = null;
+      if(Object.keys(CP).length === 0) fallbackCoinsPhRest();
+    };
+    ws.onerror = onClose;
+    ws.onclose = onClose;
+  }catch(_){
+    coinsWs = null;
+    fallbackCoinsPhRest();
+  }
+}
+
+async function fallbackCoinsPhRest(){
+  try{
+    const target = 'https://api.pro.coins.ph/openapi/quote/v1/ticker/bookTicker';
+    const d = await j('https://api.allorigins.win/raw?url='+encodeURIComponent(target), 6500);
+    let added = false;
+    (Array.isArray(d)?d:[]).forEach(t=>{
+      if(t && t.symbol && t.symbol.endsWith('PHP')){
+        if(applyCoinsQuote(t.symbol.slice(0,-3), t.bidPrice, t.askPrice)) added = true;
+      }
+    });
+    if(added || Object.keys(CP).length) scheduleCoinsRender();
+    else cpFailed = true;
+  }catch(_){
+    if(!Object.keys(CP).length) cpFailed = true;
+  }
+}
+
+function closeSockets(){
+  if(upbitWs){ try{ upbitWs.close(); }catch(_){} upbitWs = null; }
+  if(coinsWs){ try{ coinsWs.close(); }catch(_){} coinsWs = null; }
 }
 
 function premCell(cls, label, val){
@@ -382,35 +546,13 @@ function render(up, bn, cp, cpFailed){
   }).join('');
 }
 
-async function loadCoinsPh(){
-  if(cpBusy) return;
-  cpBusy = true;
-  try{
-    const cp = await getCoinsPh();
-    if(Object.keys(cp).length){
-      CP = cp;
-      cpFailed = false;
-      saveCache();
-      if(Object.keys(UP).length && Object.keys(BN).length){
-        render(UP, BN, CP, cpFailed);
-      }
-    }else{
-      cpFailed = true;
-    }
-  }catch(e){
-    cpFailed = true;
-  }finally{
-    cpBusy = false;
-  }
-}
-
 async function load(){
-  if(busy) return;  // 이전 호출이 안 끝났으면 이번 턴은 건너뜀
+  if(busy) return;
   busy = true;
+  if(retryTimer){ clearTimeout(retryTimer); retryTimer = null; }
   const btn = $('refresh');
   btn.disabled = true;
   try{
-    // 환율·업비트·바이낸스를 병렬 요청 (캐시된 환율이 없으면 환율도 함께 대기)
     const fxPromise = FX.krw
       ? Promise.resolve()
       : getFX().catch(e=>{throw new Error('환율: '+e.message)});
@@ -426,8 +568,12 @@ async function load(){
     $('err').style.display='none';
     saveCache();
   }catch(e){
-    $('err').textContent = '시세를 불러오지 못했습니다: '+e.message+' — 이 앱은 Claude 미리보기에서는 작동하지 않으며, GitHub Pages 주소나 PC에 저장한 파일로 열어야 합니다.';
+    if(!Object.keys(UP).length || !Object.keys(BN).length){
+      $('list').innerHTML = '';
+    }
+    $('err').textContent = '시세를 불러오지 못했습니다 ('+e.message+'). 잠시 후 자동으로 다시 시도합니다.';
     $('err').style.display='block';
+    retryTimer = setTimeout(refreshAll, 5000);
   }finally{
     busy = false;
     btn.disabled = false;
@@ -435,8 +581,10 @@ async function load(){
 }
 
 function refreshAll(){
+  eagerRenderUntil = Date.now() + 4000;
+  ensureUpbitWS();
+  ensureCoinsPhWS();
   load();
-  loadCoinsPh();
 }
 
 if('serviceWorker' in navigator){
@@ -454,15 +602,20 @@ if(FX.krw){
   }).catch(()=>{});
 }
 
-// 3) 업비트·바이낸스·환율과 Coins.ph를 서로 블로킹 없이 병렬 로드
+// 3) 실시간 WebSocket 및 시세 병렬 로드
 refreshAll();
 
 $('refresh').addEventListener('click', refreshAll);
 setInterval(refreshAll, 30000);                         // 전체 시세: 30초
 setInterval(()=>getFX().catch(()=>{}), 600000);         // 환율: 10분
 document.addEventListener('visibilitychange', ()=>{
-  if(document.visibilityState === 'visible' && Date.now() - lastUpdatedAt > 15000){
-    refreshAll();
+  if(document.visibilityState === 'hidden'){
+    hideCloseTimer = setTimeout(closeSockets, 20000);
+  }else{
+    if(hideCloseTimer){ clearTimeout(hideCloseTimer); hideCloseTimer = null; }
+    ensureUpbitWS();
+    ensureCoinsPhWS();
+    if(Date.now() - lastUpdatedAt > 10000) refreshAll();
   }
 });
 </script>
